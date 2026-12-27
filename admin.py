@@ -13,6 +13,7 @@ except ImportError:
 import discord
 from discord.ext import commands
 import shutil
+import sqlite3
 import os
 import json
 import importlib
@@ -89,7 +90,7 @@ class AdminSystem(commands.Cog):
                     # 4. Total Flames Circulation
                     try:
                         with self.get_db_connection() as conn:
-                            res = conn.execute("SELECT SUM(flames) FROM users").fetchone()
+                            res = conn.execute("SELECT SUM(balance) FROM users").fetchone()
                             total_flames = int(res[0]) if res and res[0] else 0
                     except:
                         total_flames = "Unknown"
@@ -283,8 +284,17 @@ class AdminSystem(commands.Cog):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_name = f"{self.DATABASE_PATH}.backup_{timestamp}"
         try:
-            shutil.copy2(self.DATABASE_PATH, backup_name)
-            embed = self.fiery_embed("Database Backup", f"✅ Saved in persistence volume as `{backup_name}`")
+            source_conn = sqlite3.connect(self.DATABASE_PATH, timeout=30)
+            try:
+                backup_conn = sqlite3.connect(backup_name)
+                try:
+                    source_conn.backup(backup_conn)
+                    backup_conn.commit()
+                finally:
+                    backup_conn.close()
+            finally:
+                source_conn.close()
+            embed = self.fiery_embed("Database Backup", f"✅ Consistent SQLite backup saved as `{backup_name}`")
         except Exception as e:
             embed = self.fiery_embed("Backup Failure", f"❌ **ERROR:** {e}")
         

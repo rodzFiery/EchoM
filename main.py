@@ -47,8 +47,13 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 AUDIT_CHANNEL_ID = 1438810509322223677 # Your audit channel
 STREAK_ALERTS_CHANNEL_ID = 1438810509322223677 # Red Room Channel for Pings
 
-# The database module is the single source of truth for the persistent database path.
-DATABASE_PATH = db_module.DATABASE_PATH
+# --- ADDED: RAILWAY PERSISTENT VOLUME INJECTION ---
+if os.path.exists("/data"):
+    db_module.DATABASE_PATH = "/data/database.db"
+    DATABASE_PATH = db_module.DATABASE_PATH
+else:
+    DATABASE_PATH = db_module.DATABASE_PATH
+# --------------------------------------------------
 
 intents = discord.Intents.all()
 # Explicitly forcing Message Content intent in code for Railway stability
@@ -67,7 +72,7 @@ AUTO_IGNIS_ROLE = 0    # ADDED: Persistence for Hourly Pings
 # --- ADDED TO REPAIR ENGINE COG DEPENDENCIES ---
 # The new ignis.py expects these parameters to reside explicitly on main.py level for sys.modules maps
 update_user_stats_async = prizes_module.update_user_stats_async
-save_game_config_func = None
+save_game_config_func = save_game_config if 'save_game_config' in globals() else None
 AUDIT_CHANNEL_ID = AUDIT_CHANNEL_ID
 
 # Ranks and Classes now sourced from worknranks.py
@@ -107,9 +112,44 @@ def load_game_config():
         if row_cr: crime_game_edition = int(row_cr['value'])
 
 def init_db():
-    """Initialize shared schemas through the central database module."""
+    # FIXED: Initialize via db_module
     db_module.init_db()
+    # ADDED: Ensure the relationships table used by shop/ship is initialized centrally
+    with get_db_connection() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS relationships (
+                user_one INTEGER,
+                user_two INTEGER,
+                type TEXT,
+                shared_luck REAL DEFAULT 0.0,
+                passive_income REAL DEFAULT 0.0,
+                PRIMARY KEY (user_one, user_two)
+            )""")
+        conn.execute("CREATE TABLE IF NOT EXISTS ignis_settings (guild_id INTEGER PRIMARY KEY, role_id INTEGER)")
+        
+        # Schema migration check: safely drop the old participants table if it lacks the correct schema columns
+        try:
+            conn.execute("SELECT team_num FROM crime_lobby_participants LIMIT 1")
+        except sqlite3.OperationalError:
+            conn.execute("DROP TABLE IF EXISTS crime_lobby_participants")
 
+        # Re-register Partners In Crime tables under the exact specified 4-column schema architecture
+        conn.execute("CREATE TABLE IF NOT EXISTS crime_lobby_participants (guild_id INTEGER, user_id INTEGER, team_num INTEGER, slot_num INTEGER)")
+        conn.execute("CREATE TABLE IF NOT EXISTS crime_server_stats (guild_id INTEGER PRIMARY KEY, server_edition INTEGER DEFAULT 1)")
+        
+        # --- ADDED: DATABASE INITIALIZATION FOR DUNGEON PETS ---
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_pets (
+                guild_id INTEGER,
+                user_id INTEGER,
+                pet_name TEXT,
+                rarity TEXT,
+                luck_boost REAL,
+                avatar_owner_id INTEGER,
+                avatar_owner_name TEXT,
+                PRIMARY KEY (guild_id, user_id, pet_name)
+            )
+        """)
+        conn.commit()
 
 init_db()
 
@@ -473,12 +513,14 @@ async def streaks(ctx):
 @bot.command()
 async def buytitle(ctx, *, title_choice: str = None):
     """Market purchase command for prestige titles."""
-    shop = bot.get_cog("ShopSystem")
+    shop = bot.get_cog("Shop")
     if not shop:
         embed = fiery_embed("Market Error", "❌ The Black Market is currently closed.")
         file = discord.File("LobbyTopRight.jpg", filename="LobbyTopRight.jpg")
         return await ctx.send(file=file, embed=embed)
-    pass
+    if not title_choice:
+        return await ctx.send("Please specify the title/item you want to purchase. Use `!shop` to browse the market.")
+    return await shop.buy_item(ctx, item_name=title_choice)
 
 @bot.command()
 async def favor(ctx):
@@ -498,10 +540,24 @@ async def favor(ctx):
         return await ctx.send(file=file, embed=embed)
 
     with get_db_connection() as conn:
-        conn.execute("UPDATE users SET balance = balance - ? WHERE id = ?", (cost, ctx.author.id))
+        debit = conn.execute(
+            "UPDATE users SET balance = balance - ? WHERE id = ? AND balance >= ?",
+            (cost, ctx.author.id, cost)
+        )
+        if debit.rowcount != 1:
+            conn.rollback()
+            embed = fiery_embed("Favor Rejected", "❌ Your balance changed before payment completed. No Flames were taken.")
+            return await ctx.send(embed=embed)
         conn.commit()
     
-    await ext.activate_peak_heat(ctx)
+    try:
+        await ext.activate_peak_heat(ctx)
+    except Exception:
+        # Refund if the paid activation could not be completed.
+        with get_db_connection() as conn:
+            conn.execute("UPDATE users SET balance = balance + ? WHERE id = ?", (cost, ctx.author.id))
+            conn.commit()
+        raise
     embed = fiery_embed("MASTER'S FAVOR", f"🔥 <@{ctx.author.id}> has bribed the Master. **PEAK HEAT IS NOW ACTIVE!**", color=0xFF0000)
     file = discord.File("LobbyTopRight.jpg", filename="LobbyTopRight.jpg")
     await ctx.send(file=file, embed=embed)

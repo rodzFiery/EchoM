@@ -154,12 +154,15 @@ class Collect(commands.Cog):
             await audit_channel.send(embed=embed)
 
     def update_user_stats(self, guild_id, user_id, xp, flames, channel_id=None, is_reaction=False, is_fight=False, hg_kill=0, hg_fb=False, hg_play=False, hg_rank=0, badge=None, ship_partner=None):
-        with self.get_db_connection() as conn:
-            conn.execute(
-                "UPDATE users SET xp = xp + ?, balance = balance + ? WHERE id = ?",
-                (xp, flames, user_id)
-            )
-            conn.commit()
+        # Route all currency/XP through the canonical reward pipeline so class,
+        # mode, inventory, boosts, audit and quest rules remain consistent.
+        try:
+            import main as main_module
+            updater = getattr(main_module, "update_user_stats_async", None)
+            if updater:
+                asyncio.create_task(updater(user_id, amount=flames, xp_gain=xp, source="Collect Activity"))
+        except Exception as exc:
+            print(f"[Collect] Reward scheduling failed for {user_id}: {exc}")
         
         if user_id not in self.hourly_log:
             self.hourly_log[user_id] = {'guild_id': guild_id, 'xp': 0, 'flames': 0, 'pics': {}, 'reactions': 0, 'fights': 0, 'hg_kills': 0, 'hg_first_bloods': 0, 'hg_plays': 0, 'hg_top1': 0, 'hg_top2': 0, 'hg_top3': 0, 'hg_top4': 0, 'hg_top5': 0, 'badges': [], 'ships': []}

@@ -20,11 +20,9 @@ import asyncio
 from datetime import datetime, timezone
 import sys
 
-# Persistence Logic for Database
-if os.path.exists("/app/data"):
-    DATABASE_PATH = "/app/data/economy.db"
-else:
-    DATABASE_PATH = "data/economy.db"
+# Shared persistent database path used by the rest of EchoM.
+import database as db_module
+DATABASE_PATH = db_module.DATABASE_PATH
 
 # AUDIT CHANNEL LOGGING
 AUDIT_CHANNEL_ID = 1438810509322223677
@@ -143,7 +141,7 @@ class DiceGame(commands.Cog):
         self.init_dice_db()
 
     def get_db_connection(self):
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = db_module.get_db_connection()
         conn.row_factory = sqlite3.Row
         return conn
 

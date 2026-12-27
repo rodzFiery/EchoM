@@ -26,7 +26,8 @@ class InfoView(discord.ui.View):
 # --- NEW COMPONENT: VELVETDEX SELECT ---
 
 class VelvetdexSelect(discord.ui.Select):
-    def __init__(self, cards):
+    def __init__(self, cards, guild_id):
+        self.guild_id = guild_id
         options = []
         # Create an option for each caught card
         for c in cards:
@@ -43,8 +44,8 @@ class VelvetdexSelect(discord.ui.Select):
         
         with main_mod.get_db_connection() as conn:
             row = conn.execute(
-                "SELECT card_name, tier, intel, powers FROM user_cards WHERE rowid = ?",
-                (card_db_id,)
+                "SELECT card_name, tier, intel, powers FROM user_cards WHERE rowid = ? AND guild_id = ?",
+                (card_db_id, self.guild_id)
             ).fetchone()
 
         if not row:
@@ -99,10 +100,11 @@ class PetSelectionView(discord.ui.View):
         pass
 
 class VelvetdexView(discord.ui.View):
-    def __init__(self, cards, target, current_page=0):
+    def __init__(self, cards, target, guild_id, current_page=0):
         super().__init__(timeout=180)
         self.cards = cards
         self.target = target
+        self.guild_id = guild_id
         self.current_page = current_page
         self.per_page = 25
         
@@ -112,7 +114,7 @@ class VelvetdexView(discord.ui.View):
         current_slice = self.cards[start:end]
         
         # Add Select menu
-        self.add_item(VelvetdexSelect(current_slice))
+        self.add_item(VelvetdexSelect(current_slice, self.guild_id))
         
         # Disable buttons based on page count
         if len(self.cards) > self.per_page:
@@ -128,14 +130,14 @@ class VelvetdexView(discord.ui.View):
     async def update_view(self, interaction: discord.Interaction):
         main_mod = sys.modules['__main__']
         with main_mod.get_db_connection() as conn:
-            pet_row = conn.execute("SELECT card_name FROM user_pets WHERE user_id = ?", (self.target.id,)).fetchone()
+            pet_row = conn.execute("SELECT card_name FROM card_companions_guild WHERE guild_id = ? AND user_id = ?", (self.guild_id, self.target.id)).fetchone()
             pet_display = f"\n🐾 **Active Pet:** {pet_row[0]}" if pet_row else "\n🐾 **Active Pet:** None"
         
         embed = main_mod.fiery_embed(f"📂 {self.target.display_name.upper()}'S VELVETDEX", 
                                      f"Select an asset signature from the dropdown (Page {self.current_page + 1}).{pet_display}")
         
         # Re-create view to update buttons/select
-        new_view = VelvetdexView(self.cards, self.target, self.current_page)
+        new_view = VelvetdexView(self.cards, self.target, self.guild_id, self.current_page)
         await interaction.response.edit_message(embed=embed, view=new_view)
 
     async def next_page(self, interaction: discord.Interaction):
@@ -162,7 +164,7 @@ class PokedexView(discord.ui.View):
         if interaction.user.id != self.target.id:
             return await interaction.response.send_message("This is not your archive, toy.", ephemeral=True)
         
-        self.self.current_category = select.values[0]
+        self.current_category = select.values[0]
         await self.update_display(interaction)
 
     async def update_display(self, interaction):
@@ -271,6 +273,35 @@ class CardSystem(commands.Cog):
         buf.seek(0)
         return buf
 
+    async def _current_member_ids(self, guild, candidate_ids=None):
+        """Return IDs verified against THIS guild; never infer membership from another guild.
+
+        Bulk member fetching is preferred. If Discord does not permit it (for example,
+        the privileged Members intent is unavailable), use the local cache and then
+        verify uncached card owners with this guild's fetch_member endpoint.
+        """
+        try:
+            return {int(member.id) async for member in guild.fetch_members(limit=None) if not member.bot}
+        except Exception as bulk_error:
+            verified = {int(member.id) for member in getattr(guild, "members", []) if not member.bot}
+            if candidate_ids:
+                for raw_id in set(candidate_ids):
+                    if raw_id is None:
+                        continue
+                    member_id = int(raw_id)
+                    if member_id in verified:
+                        continue
+                    try:
+                        member = await guild.fetch_member(member_id)
+                        if not member.bot:
+                            verified.add(member_id)
+                    except Exception:
+                        # Not a current member of this guild (or not fetchable).
+                        continue
+            if not verified and not candidate_ids:
+                print(f"[CARDS] Could not fetch members for guild {guild.id}: {bulk_error}")
+            return verified
+
     def _init_db(self):
         main_mod = sys.modules['__main__']
         with main_mod.get_db_connection() as conn:
@@ -278,8 +309,14 @@ class CardSystem(commands.Cog):
             conn.execute("CREATE TABLE IF NOT EXISTS user_cards (user_id INTEGER, card_name TEXT, tier TEXT, intel TEXT, powers TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)")
             conn.execute("CREATE TABLE IF NOT EXISTS card_config (key TEXT PRIMARY KEY, value TEXT)")
             conn.execute("CREATE TABLE IF NOT EXISTS card_mastery (user_id INTEGER, mastery_key TEXT, PRIMARY KEY (user_id, mastery_key))")
-            # NEW TABLE: To store the pet/companion (added avatar_url column)
-            conn.execute("CREATE TABLE IF NOT EXISTS user_pets (user_id INTEGER PRIMARY KEY, card_rowid INTEGER, card_name TEXT, avatar_url TEXT)")
+            # Guild-scoped companions; legacy global table is retained for rollback/data recovery.
+            conn.execute("CREATE TABLE IF NOT EXISTS card_companions_guild (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, card_rowid INTEGER, card_name TEXT, avatar_url TEXT, PRIMARY KEY (guild_id, user_id))")
+            # Repair partially-created tables from earlier card-isolation attempts.
+            companion_columns = {row[1] for row in conn.execute("PRAGMA table_info(card_companions_guild)").fetchall()}
+            for column_name, column_type in (("guild_id", "INTEGER"), ("user_id", "INTEGER"), ("card_rowid", "INTEGER"), ("card_name", "TEXT"), ("avatar_url", "TEXT")):
+                if column_name not in companion_columns:
+                    conn.execute(f"ALTER TABLE card_companions_guild ADD COLUMN {column_name} {column_type}")
+            # Guild ownership is mandatory for all new catches. Legacy rows remain NULL and are never shown in a server.
             # ADDED: PING TABLE
             conn.execute("CREATE TABLE IF NOT EXISTS supreme_pings (user_id INTEGER PRIMARY KEY)")
             
@@ -295,11 +332,13 @@ class CardSystem(commands.Cog):
             if 'powers' not in columns:
                 conn.execute("ALTER TABLE user_cards ADD COLUMN powers TEXT")
             
-            # Migration check for user_pets
-            cursor = conn.execute("PRAGMA table_info(user_pets)")
-            pet_cols = [column[1] for column in cursor.fetchall()]
-            if 'avatar_url' not in pet_cols:
-                conn.execute("ALTER TABLE user_pets ADD COLUMN avatar_url TEXT")
+            cursor = conn.execute("PRAGMA table_info(user_cards)")
+            columns = [column[1] for column in cursor.fetchall()]
+            if 'guild_id' not in columns:
+                conn.execute("ALTER TABLE user_cards ADD COLUMN guild_id INTEGER")
+            if 'card_member_id' not in columns:
+                conn.execute("ALTER TABLE user_cards ADD COLUMN card_member_id INTEGER")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_user_cards_guild_user ON user_cards(guild_id, user_id, timestamp)")
             
             conn.commit()
 
@@ -326,13 +365,16 @@ class CardSystem(commands.Cog):
         
         main_mod = sys.modules['__main__']
         user_id = interaction.user.id
+        if interaction.guild is None:
+            return await interaction.response.send_message("This card action is only available inside its server.", ephemeral=True)
+        guild_id = interaction.guild.id
 
         # --- LOGIC FOR VIEW INTEL ---
         if custom_id == "view_intel_persistent":
             with main_mod.get_db_connection() as conn:
                 row = conn.execute(
-                    "SELECT card_name, tier, intel, powers FROM user_cards WHERE user_id = ? ORDER BY timestamp DESC LIMIT 1",
-                    (user_id,)
+                    "SELECT card_name, tier, intel, powers FROM user_cards WHERE user_id = ? AND guild_id = ? ORDER BY timestamp DESC LIMIT 1",
+                    (user_id, guild_id)
                 ).fetchone()
 
             if not row:
@@ -379,8 +421,17 @@ class CardSystem(commands.Cog):
 
             with main_mod.get_db_connection() as conn:
                 # Find the rowid and original name for this specific card using name check
-                row = conn.execute("SELECT rowid, card_name FROM user_cards WHERE user_id = ? AND UPPER(card_name) = ? ORDER BY timestamp DESC LIMIT 1", (user_id, card_name.upper())).fetchone()
-                if row:
+                row = conn.execute("SELECT rowid, card_name, card_member_id FROM user_cards WHERE user_id = ? AND guild_id = ? AND UPPER(card_name) = ? ORDER BY timestamp DESC LIMIT 1", (user_id, guild_id, card_name.upper())).fetchone()
+                member_is_present = False
+                if row and row[2] is not None:
+                    member_is_present = interaction.guild.get_member(row[2]) is not None
+                    if not member_is_present:
+                        try:
+                            await interaction.guild.fetch_member(row[2])
+                            member_is_present = True
+                        except discord.NotFound:
+                            member_is_present = False
+                if row and member_is_present:
                     db_rowid = row[0]
                     db_name = row[1]
                     avatar_url = None
@@ -393,8 +444,8 @@ class CardSystem(commands.Cog):
                     if target_member:
                         avatar_url = target_member.display_avatar.url
                     
-                    conn.execute("INSERT OR REPLACE INTO user_pets (user_id, card_rowid, card_name, avatar_url) VALUES (?, ?, ?, ?)", 
-                                 (user_id, db_rowid, db_name, avatar_url))
+                    conn.execute("INSERT OR REPLACE INTO card_companions_guild (guild_id, user_id, card_rowid, card_name, avatar_url) VALUES (?, ?, ?, ?, ?)", 
+                                 (guild_id, user_id, db_rowid, db_name, avatar_url))
                     conn.commit()
                     await interaction.response.send_message(f"✅ **{db_name}** is now your active pet following you!", ephemeral=True)
                 else:
@@ -477,7 +528,7 @@ class CardSystem(commands.Cog):
 
         # FIXED EXPLICITLY: Force an API-level fetch to guarantee we ONLY sample real local guild members
         try:
-            members = [m for m in await guild.fetch_members(limit=None).flatten() if not m.bot]
+            members = [m async for m in guild.fetch_members(limit=None) if not m.bot]
         except:
             members = [m for m in guild.members if not m.bot]
             
@@ -554,21 +605,15 @@ class CardSystem(commands.Cog):
         """The Listener: Increments activity pool and checks for spawn readiness."""
         if message.author.bot or not message.guild: return
         
-        # Track global server activity
-        self.activity_pool += 1
-        
         # --- START ADDITION: GUILD ACTIVITY ISOLATION ---
         if message.guild.id not in self.guild_activity_pool:
             self.guild_activity_pool[message.guild.id] = 0
         self.guild_activity_pool[message.guild.id] += 1
-        self.activity_pool = self.guild_activity_pool[message.guild.id]
         # --- END ADDITION ---
 
-        if self.activity_pool >= self.required_activity:
+        if self.guild_activity_pool[message.guild.id] >= self.required_activity:
             # Chance check lowered to 0.25 (25%) to slow down the high-frequency drops
             if random.random() < 0.25: 
-                self.activity_pool = 0
-                
                 # --- START ADDITION: RESET GUILD POOL ---
                 self.guild_activity_pool[message.guild.id] = 0
                 # --- END ADDITION ---
@@ -592,8 +637,11 @@ class CardSystem(commands.Cog):
         if not self.current_card or card_name.strip().lower() != self.current_card['name'].strip().lower():
             return await ctx.reply("❌ Asset signal lost or incorrect ID signature!")
         
+        if ctx.guild is None:
+            return await ctx.reply("Cards can only be caught inside a server.")
         main_mod = sys.modules['__main__']
         user_id = ctx.author.id
+        guild_id = ctx.guild.id
         card = self.current_card
         
         # Prepare View - Passing card here though the listener handles it
@@ -608,11 +656,11 @@ class CardSystem(commands.Cog):
         with main_mod.get_db_connection() as conn:
             # Save card with Intel and Powers (serialized to JSON)
             conn.execute(
-                "INSERT INTO user_cards (user_id, card_name, tier, intel, powers) VALUES (?, ?, ?, ?, ?)", 
-                (user_id, card['name'], card['tier'], card['intel'], json.dumps(card['powers']))
+                "INSERT INTO user_cards (user_id, card_name, tier, intel, powers, guild_id, card_member_id) VALUES (?, ?, ?, ?, ?, ?, ?)", 
+                (user_id, card['name'], card['tier'], card['intel'], json.dumps(card['powers']), guild_id, card['id'])
             )
             conn.commit()
-            total_count = conn.execute("SELECT COUNT(*) FROM user_cards WHERE user_id = ?", (user_id,)).fetchone()[0]
+            total_count = conn.execute("SELECT COUNT(*) FROM user_cards WHERE user_id = ? AND guild_id = ?", (user_id, guild_id)).fetchone()[0]
 
         # Get color based on tier
         _, color = self.get_random_tier()
@@ -635,38 +683,38 @@ class CardSystem(commands.Cog):
     async def pokedex(self, ctx, member: discord.Member = None):
         """Displays the neural archive sorted by rarity and user identity."""
         target = member or ctx.author
+        if ctx.guild is None:
+            return await ctx.send("This archive is only available inside a server.")
         main_mod = sys.modules['__main__']
         
         with main_mod.get_db_connection() as conn:
             # Retrieve intel and powers along with count
             rows = conn.execute(
-                "SELECT card_name, tier, intel, powers, COUNT(*) as count FROM user_cards WHERE user_id = ? "
-                "GROUP BY card_name, tier ORDER BY "
+                "SELECT card_name, tier, intel, powers, card_member_id, COUNT(*) as count FROM user_cards WHERE user_id = ? AND guild_id = ? "
+                "GROUP BY card_name, tier, card_member_id ORDER BY "
                 "CASE tier WHEN 'supreme' THEN 1 WHEN 'legendary' THEN 2 WHEN 'platine' THEN 3 "
                 "WHEN 'epic' THEN 4 WHEN 'rare' THEN 5 ELSE 6 END", 
-                (target.id,)
+                (target.id, ctx.guild.id)
             ).fetchall()
-            
-            # --- START ADDITION: GUILD VISUAL ISOLATION FOR POKEDEX ---
-            guild_member_names = [m.display_name.lower() for m in ctx.guild.members]
-            guild_member_names.extend([m.name.lower() for m in ctx.guild.members])
-            rows = [r for r in rows if r[0].lower() in guild_member_names]
-            # --- END ADDITION ---
+            current_member_ids = await self._current_member_ids(ctx.guild, [r[4] for r in rows])
+            rows = [r for r in rows if r[4] is not None and int(r[4]) in current_member_ids]
             
             # Logic to count unique members caught
             unique_members_caught = conn.execute(
-                "SELECT COUNT(DISTINCT card_name) FROM user_cards WHERE user_id = ?", 
-                (target.id,)
+                "SELECT COUNT(DISTINCT card_name) FROM user_cards WHERE user_id = ? AND guild_id = ?", 
+                (target.id, ctx.guild.id)
             ).fetchone()[0]
 
             # --- START ADDITION: CORRECT COUNT FOR GUILD ---
             unique_members_caught = len(set([r[0].lower() for r in rows]))
             # --- END ADDITION ---
 
-            # FETCH PET DATA
-            pet_row = conn.execute("SELECT card_name, avatar_url FROM user_pets WHERE user_id = ?", (target.id,)).fetchone()
-            pet_name = pet_row[0] if pet_row else "None"
-            pet_avatar = pet_row[1] if pet_row else None
+            # FETCH PET DATA only while its source member remains in this server
+            pet_row = conn.execute("SELECT card_name, avatar_url, card_rowid FROM card_companions_guild WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, target.id)).fetchone()
+            pet_member_row = conn.execute("SELECT card_member_id FROM user_cards WHERE rowid = ? AND guild_id = ?", (pet_row[2], ctx.guild.id)).fetchone() if pet_row and pet_row[2] is not None else None
+            pet_valid = bool(pet_member_row and pet_member_row[0] is not None and int(pet_member_row[0]) in current_member_ids)
+            pet_name = pet_row[0] if pet_valid else "None"
+            pet_avatar = pet_row[1] if pet_valid else None
 
         if not rows:
             return await ctx.send(f"📕 {target.display_name}'s Archive is empty. No neural patterns recorded.")
@@ -678,7 +726,7 @@ class CardSystem(commands.Cog):
         tiers_data = {}
         last_card_caught = None 
         for row in rows:
-            name, tier, intel, powers, count = row[0], row[1], row[2], row[3], row[4]
+            name, tier, intel, powers, count = row[0], row[1], row[2], row[3], row[5]
             if tier not in tiers_data: tiers_data[tier] = []
             tiers_data[tier].append(f"• **{name}** x{count}")
             # Prep data for the button
@@ -708,32 +756,34 @@ class CardSystem(commands.Cog):
         view = InfoView(last_card_caught) if last_card_caught else None
         await ctx.send(embed=embed, view=view)
 
-    @commands.command(name="velvetdex")
+    @commands.command(name="velvetdex", aliases=["velvedex"])
     async def velvetdex(self, ctx, member: discord.Member = None):
         """Consult the specific stats and intel of assets caught by a user."""
         target = member or ctx.author
+        if ctx.guild is None:
+            return await ctx.send("This archive is only available inside a server.")
         main_mod = sys.modules['__main__']
 
         with main_mod.get_db_connection() as conn:
             # Get individual rows to display in the select menu
             # NEW: Sorted by top rarity first for better organization
             rows = conn.execute(
-                "SELECT rowid, card_name, tier FROM user_cards WHERE user_id = ? ORDER BY "
+                "SELECT rowid, card_name, tier, card_member_id FROM user_cards WHERE user_id = ? AND guild_id = ? ORDER BY "
                 "CASE tier WHEN 'supreme' THEN 1 WHEN 'legendary' THEN 2 WHEN 'platine' THEN 3 "
                 "WHEN 'epic' THEN 4 WHEN 'rare' THEN 5 ELSE 6 END, timestamp DESC",
-                (target.id,)
+                (target.id, ctx.guild.id)
             ).fetchall()
-            
-            # --- START ADDITION: GUILD VISUAL ISOLATION FOR VELVETDEX ---
-            guild_member_names = [m.display_name.lower() for m in ctx.guild.members]
-            guild_member_names.extend([m.name.lower() for m in ctx.guild.members])
-            rows = [r for r in rows if r[1].lower() in guild_member_names]
-            # --- END ADDITION ---
 
-            # FETCH PET DATA
-            pet_row = conn.execute("SELECT card_name, avatar_url FROM user_pets WHERE user_id = ?", (target.id,)).fetchone()
-            pet_display = f"\n🐾 **Active Pet:** {pet_row[0]}" if pet_row else "\n🐾 **Active Pet:** None"
-            pet_avatar = pet_row[1] if pet_row else None
+            current_member_ids = await self._current_member_ids(ctx.guild, [r[3] for r in rows])
+            rows = [r for r in rows if r[3] is not None and int(r[3]) in current_member_ids]
+            # FETCH PET DATA only if its source member is still in this server
+            pet_row = conn.execute("SELECT card_name, avatar_url, card_rowid FROM card_companions_guild WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, target.id)).fetchone()
+            pet_valid = False
+            if pet_row and pet_row[2] is not None:
+                pet_member_row = conn.execute("SELECT card_member_id FROM user_cards WHERE rowid = ? AND guild_id = ?", (pet_row[2], ctx.guild.id)).fetchone()
+                pet_valid = bool(pet_member_row and pet_member_row[0] is not None and int(pet_member_row[0]) in current_member_ids)
+            pet_display = f"\n🐾 **Active Pet:** {pet_row[0]}" if pet_valid else "\n🐾 **Active Pet:** None"
+            pet_avatar = pet_row[1] if pet_valid else None
 
         if not rows:
             return await ctx.send(f"📕 {target.display_name}'s Velvetdex is currently offline. No assets recorded.")
@@ -753,7 +803,7 @@ class CardSystem(commands.Cog):
             embed.set_thumbnail(url=target.display_avatar.url)
         
         # FIXED: Using Paginated VelvetdexView
-        view = VelvetdexView(card_list, target)
+        view = VelvetdexView(card_list, target, ctx.guild.id)
         await ctx.send(embed=embed, view=view)
 
     @commands.command(name="collections")
