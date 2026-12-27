@@ -2,34 +2,75 @@ import discord
 import random
 import json
 import os
+import sqlite3
 from datetime import datetime, timezone
 
-def calculate_item_bonuses(user_id, get_user, bot):
-    """ADDED: Calculates total Protection and Luck from owned Black Market assets."""
-    user = get_user(user_id)
-    if not user: return 0, 0
+def _safe_inventory(user):
     try:
-        titles = json.loads(user['titles'])
-    except:
+        value = json.loads(user["titles"] or "[]")
+        return value if isinstance(value, list) else []
+    except (TypeError, ValueError, KeyError):
+        return []
+
+
+def calculate_item_bonuses(user_id, get_user, bot):
+    """Return the strongest owned House protection and Pet luck bonuses."""
+    user = get_user(user_id)
+    if not user:
         return 0, 0
-        
+    shop_cog = bot.get_cog("Shop") or bot.get_cog("ShopSystem")
+    if not shop_cog:
+        return 0, 0
     total_prot = 0
     total_luck = 0
-    
-    shop_cog = bot.get_cog("ShopSystem") 
-    if not shop_cog: 
-        return 0, 0
-    
-    for item_name in titles:
-        # Cross-references name with Shop MARKET_DATA via the scanner helper
-        item_details = shop_cog.get_item_details(item_name)
-        if item_details:
-            item_data, cat, tier = item_details
-            if item_data:
-                if cat == "Houses": total_prot += item_data.get("prot", 0)
-                if cat == "Pets": total_luck += item_data.get("luck", 0)
-            
+    for item_name in _safe_inventory(user):
+        item, category, _tier = shop_cog.get_item_details(item_name)
+        if not item:
+            continue
+        if category == "Houses":
+            total_prot = max(total_prot, int(item.get("prot", 0)))
+        elif category == "Pets":
+            total_luck = max(total_luck, int(item.get("luck", 0)))
+        else:
+            total_prot = max(total_prot, int(item.get("prot", 0)))
+            total_luck = max(total_luck, int(item.get("luck", 0)))
     return total_prot, total_luck
+
+
+def _permanent_item_multipliers(user, bot):
+    """Apply permanent numeric shop effects; descriptive-only items stay cosmetic."""
+    flames_mult = 1.0
+    xp_mult = 1.0
+    shop = bot.get_cog("Shop") or bot.get_cog("ShopSystem")
+    if not shop:
+        return flames_mult, xp_mult
+    for item_name in _safe_inventory(user):
+        item, category, _tier = shop.get_item_details(item_name)
+        if not item:
+            continue
+        # Explicit permanent effects from the current market catalogue.
+        if item_name == "Demon Heart":
+            flames_mult += 0.05
+        elif item_name == "Star Soul":
+            flames_mult += 0.15
+            xp_mult += 0.15
+        elif item_name == "The Velvet Throne":
+            flames_mult += 0.05
+        elif item_name == "Rosewood Cane":
+            pass  # Its luck value is consumed by game bonus calculation.
+    return flames_mult, xp_mult
+
+
+def _active_boost_multipliers(conn, user_id, now):
+    """Read and expire timed boosts in the same transaction as the reward."""
+    conn.execute("DELETE FROM active_boosts WHERE expires_at IS NOT NULL AND expires_at <= ?", (now.isoformat(),))
+    rows = conn.execute("SELECT boost_key, multiplier FROM active_boosts WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)", (user_id, now.isoformat())).fetchall()
+    result = {"flames": 1.0, "xp": 1.0, "all": 1.0, "work": 1.0, "flirt": 1.0, "work_flames": 1.0, "work_xp": 1.0}
+    for row in rows:
+        key = str(row["boost_key"]).lower()
+        if key in result:
+            result[key] *= max(1.0, float(row["multiplier"]))
+    return result
 
 async def update_user_stats_async(user_id, amount, xp_gain, wins, kills, deaths, source, get_user, bot, get_db_connection, CLASSES, nsfw_mode_active, send_audit_log):
     # Fetch fresh user data at the start of the async call
@@ -39,8 +80,9 @@ async def update_user_stats_async(user_id, amount, xp_gain, wins, kills, deaths,
     
     ext = bot.get_cog("FieryExtensions")
     
-    # --- STAT INTEGRATION ---
+    # --- INVENTORY / BOOST INTEGRATION ---
     u_prot, u_luck = calculate_item_bonuses(user_id, get_user, bot)
+    item_flames_mult, item_xp_mult = _permanent_item_multipliers(user, bot)
     
     # --- ANNIVERSARY MULTIPLIER LOGIC ---
     anni_mult = 1.0
@@ -70,14 +112,28 @@ async def update_user_stats_async(user_id, amount, xp_gain, wins, kills, deaths,
     final_luck_mult = 2.0 if luck_roll <= u_luck else 1.0
     
     # Preservation of the calculation line per instructions
-    final_amount = int(amount * b_flames * heat_mult * nsfw_mult * final_luck_mult * anni_mult)
-    final_xp = int(xp_gain * b_xp * xp_heat_mult * nsfw_mult * anni_mult)
+    final_amount = int(amount * b_flames * item_flames_mult * heat_mult * nsfw_mult * final_luck_mult * anni_mult)
+    final_xp = int(xp_gain * b_xp * item_xp_mult * xp_heat_mult * nsfw_mult * anni_mult)
 
     pending_rewards = []
+    pending_audit_logs = []
     tax_paid = 0
 
     # --- SQL TRANSACTION BLOCK ---
     with get_db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        fresh_user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if fresh_user:
+            user = fresh_user
+        boosts = _active_boost_multipliers(conn, user_id, datetime.now(timezone.utc))
+        final_amount = int(final_amount * boosts["all"] * boosts["flames"])
+        final_xp = int(final_xp * boosts["all"] * boosts["xp"])
+        if source == "Work":
+            final_amount = int(final_amount * boosts["work_flames"] * boosts["work"])
+            final_xp = int(final_xp * boosts["work_xp"])
+        elif source == "Flirt":
+            final_amount = int(final_amount * boosts["flirt"])
+            final_xp = int(final_xp * boosts["flirt"])
         conn.execute("INSERT OR IGNORE INTO quests (user_id) VALUES (?)", (user_id,))
         
         # --- RELATIONSHIP PASSIVE INCOME LOGIC ---
@@ -90,8 +146,10 @@ async def update_user_stats_async(user_id, amount, xp_gain, wins, kills, deaths,
                     partner_share = int(final_amount * share_rate)
                     conn.execute("UPDATE users SET balance = balance + ? WHERE id = ?", (partner_share, partner_id))
                     if send_audit_log:
-                        await send_audit_log(partner_id, partner_share, f"Shared Income from Asset <@{user_id}>")
-        except: pass
+                        pending_audit_logs.append((partner_id, partner_share, f"Shared Income from Asset <@{user_id}>", 0))
+        except sqlite3.OperationalError:
+            # Older databases may not yet have relationship data; schema migration runs at startup.
+            pass
 
         # --- CONTRACT TAX LOGIC ---
         active_contract = conn.execute("SELECT * FROM contracts WHERE submissive_id = ?", (user_id,)).fetchone()
@@ -105,10 +163,11 @@ async def update_user_stats_async(user_id, amount, xp_gain, wins, kills, deaths,
                         final_amount -= tax_paid
                         conn.execute("UPDATE users SET balance = balance + ? WHERE id = ?", (tax_paid, active_contract['dominant_id']))
                         if send_audit_log:
-                            await send_audit_log(active_contract['dominant_id'], tax_paid, f"⛓️ Contract Tax: Extracted from <@{user_id}>")
+                            pending_audit_logs.append((active_contract['dominant_id'], tax_paid, f"⛓️ Contract Tax: Extracted from <@{user_id}>", 0))
                 else:
                     conn.execute("DELETE FROM contracts WHERE submissive_id = ?", (user_id,))
-            except: pass
+            except (TypeError, ValueError, KeyError):
+                pass
         
         # --- LEGENDARY BLOOD BOUNTY ---
         if kills > 0 and ext and hasattr(ext, 'master_present') and ext.master_present:
@@ -170,11 +229,7 @@ async def update_user_stats_async(user_id, amount, xp_gain, wins, kills, deaths,
                     conn.execute("UPDATE quests SET w10 = 0 WHERE user_id = ?", (user_id,))
                     pending_rewards.append(("Weekly Reward", 2000, 1000))
             
-            # ADDED: Logic to ensure win.py commands count towards General Activity
-            high_yield_sources = ["Slut", "Cuckhold", "Deepthroat", "Spit", "Tease"]
-            if source in high_yield_sources:
-                 conn.execute("UPDATE quests SET d12 = d12 + 1, w6 = w6 + 1 WHERE user_id = ?", (user_id,))
-
+            # Every eligible reward source contributes exactly one general-activity tick.
             conn.execute("UPDATE quests SET d12 = d12 + 1, w6 = w6 + 1 WHERE user_id = ?", (user_id,))
             q_gen = conn.execute("SELECT d12, w6 FROM quests WHERE user_id = ?", (user_id,)).fetchone()
             if q_gen and q_gen['d12'] >= 10: 
@@ -201,12 +256,16 @@ async def update_user_stats_async(user_id, amount, xp_gain, wins, kills, deaths,
         conn.execute("UPDATE global_stats SET total_kills = total_kills + ?, total_deaths = total_deaths + ? WHERE id = 1", (kills, deaths))
         conn.commit()
 
-    # --- POST-TRANSACTION LOGS ---
+    # --- POST-TRANSACTION LOGS (never await Discord while a SQL transaction is open) ---
+    if send_audit_log:
+        for log_uid, log_amount, log_source, log_xp in pending_audit_logs:
+            await send_audit_log(log_uid, log_amount, log_source, log_xp)
     if (final_amount != 0 or final_xp > 0) and send_audit_log:
         await send_audit_log(user_id, final_amount, source, final_xp)
         
     for r_source, r_amount, r_xp in pending_rewards:
         await update_user_stats_async(user_id, r_amount, r_xp, 0, 0, 0, r_source, get_user, bot, get_db_connection, CLASSES, nsfw_mode_active, send_audit_log)
+    return {"flames": final_amount, "xp": final_xp, "tax": tax_paid}
 
 def update_user_stats(user_id, amount, xp_gain, wins, kills, deaths, get_user, CLASSES, get_db_connection):
     """Sync version for internal core calls."""

@@ -15,15 +15,13 @@ from discord.ext import commands
 import sqlite3
 import os
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import sys
 import asyncio # FIXED: Missing asyncio import added
+import database as db_module
 
-# Persistence Logic for Railway
-if os.path.exists("/app/data"):
-    DATABASE_PATH = "/app/data/economy.db"
-else:
-    DATABASE_PATH = "data/economy.db"
+# All cogs share the same database path and connection provider.
+DATABASE_PATH = db_module.DATABASE_PATH
 
 # EMOJI SET BY RARITY - REBORN WITH EROTIC THEMES
 TIER_EMOJIS = {
@@ -325,28 +323,15 @@ class ShopView(discord.ui.View):
 class Shop(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.db_path = DATABASE_PATH
+        self.db_path = db_module.DATABASE_PATH
         self.init_relation_db()
 
     def get_db_connection(self):
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return db_module.get_db_connection()
 
     def init_relation_db(self):
-        with self.get_db_connection() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS relationships (
-                user_one INTEGER,
-                user_two INTEGER,
-                type TEXT,
-                shared_luck REAL DEFAULT 0.0,
-                passive_income REAL DEFAULT 0.0,
-                shared_protection REAL DEFAULT 0.0,
-                PRIMARY KEY (user_one, user_two)
-            )""")
-            conn.commit()
-        # ADDED: Close the connection leak
-        conn.close()
+        # Migration is centralized; this call also upgrades older relationships tables.
+        db_module.init_db()
 
     def get_item_details(self, name):
         for category, tiers in MARKET_DATA.items():
@@ -438,24 +423,30 @@ class Shop(commands.Cog):
                     return await ctx.followup.send(embed=lack_emb, ephemeral=True)
                 return await ctx.send(lack_emb)
 
-            if user_row['titles'] :
-                inv = json.loads(user_row['titles'])
-            else:
+            try:
+                inv = json.loads(user_row['titles'] or "[]")
+                if not isinstance(inv, list):
+                    raise ValueError("Inventory is not a list")
+            except (TypeError, ValueError, json.JSONDecodeError):
                 inv = []
-            if found_item['name'] in inv: 
+            if found_item['name'] in inv:
                 own_emb = discord.Embed(title="❌ Already Possessed", description=f"You already own the **{found_item['name']}**.", color=0xFFFF00)
                 if isinstance(ctx, discord.Interaction):
                     return await ctx.followup.send(embed=own_emb, ephemeral=True)
                 return await ctx.send(own_emb)
 
             inv.append(found_item['name'])
-            # FIXED: Crucial update to ensure the serialized list is saved back to 'titles' column
-            conn.execute("UPDATE users SET balance = balance - ?, titles = ? WHERE id = ?", 
-                         (found_item['price'], json.dumps(inv), author.id))
-            # FIX: Database MUST be committed to stay forever
+            debit = conn.execute(
+                "UPDATE users SET balance = balance - ?, titles = ? WHERE id = ? AND balance >= ?",
+                (found_item['price'], json.dumps(inv), author.id, found_item['price'])
+            )
+            if debit.rowcount != 1:
+                conn.rollback()
+                lack_emb = discord.Embed(title="❌ Insufficient Flames", description="Your balance changed before the purchase completed. Please try again.", color=0xFF0000)
+                if isinstance(ctx, discord.Interaction):
+                    return await ctx.followup.send(embed=lack_emb, ephemeral=True)
+                return await ctx.send(embed=lack_emb)
             conn.commit()
-        # ADDED: Close the connection leak
-        conn.close()
 
         # FIXED FIRST ISSUE: Route item parameters securely into the mutual calibration ritual
         if is_marriage_ring:
@@ -660,6 +651,47 @@ class Shop(commands.Cog):
             refund_conn.close()
             await channel.send(embed=discord.Embed(title="❌ Ritual Interrupted", description="The Master is bored by your hesitation. Request expired. Transaction refunded.", color=0xFF0000))
 
+    @commands.command(name="use")
+    async def use_item(self, ctx, *, item_name: str):
+        """Consume a supported timed-boost item from the player's inventory."""
+        effects = {
+            "Pebble of Greed": ("work_flames", 1.05, 1),
+            "Polished Malachite": ("flames", 1.10, 2),
+            "Moonstone": ("flirt", 1.25, 1),
+            "Lust Crystal": ("flirt", 2.00, 1),
+            "Titan Core": ("xp", 2.00, 24),
+            "Leather Crop": ("work_xp", 1.05, 1),
+            "Electric Wand": ("work_flames", 1.10, 1),
+            "Crystal Dildo": ("xp", 1.10, 12),
+        }
+        item, category, _tier = self.get_item_details(item_name)
+        if not item:
+            return await ctx.send("❌ That item does not exist in the market.")
+        effect = effects.get(item["name"])
+        if not effect:
+            return await ctx.send("ℹ️ This asset has no consumable effect configured. It remains in your inventory.")
+        boost_key, multiplier, hours = effect
+        expires = datetime.now(timezone.utc) + timedelta(hours=hours)
+        with self.get_db_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT titles FROM users WHERE id = ?", (ctx.author.id,)).fetchone()
+            if not row:
+                return await ctx.send("❌ Your account could not be found.")
+            try:
+                inventory = json.loads(row["titles"] or "[]")
+                if not isinstance(inventory, list):
+                    inventory = []
+            except (TypeError, ValueError):
+                inventory = []
+            if item["name"] not in inventory:
+                return await ctx.send("❌ You do not own this item.")
+            inventory.remove(item["name"])
+            conn.execute("UPDATE users SET titles = ? WHERE id = ?", (json.dumps(inventory), ctx.author.id))
+            conn.execute("INSERT INTO active_boosts (user_id, boost_key, multiplier, expires_at, source_item) VALUES (?, ?, ?, ?, ?)",
+                         (ctx.author.id, boost_key, multiplier, expires.isoformat(), item["name"]))
+            conn.commit()
+        await ctx.send(f"🔥 **{item['name']} activated.** +{(multiplier - 1):.0%} effect for **{hours} hour(s)**. Expires <t:{int(expires.timestamp())}:R>.")
+
     @commands.command(name="sell")
     async def sell_item(self, ctx, *, item_name: str):
         found_item, found_cat, found_tier = self.get_item_details(item_name)
@@ -707,12 +739,8 @@ class Shop(commands.Cog):
             for name in inv:
                 item, cat, tier = self.get_item_details(name)
                 if item:
-                    if cat == "Houses": total_prot += item.get('prot', 0)
-                    elif cat == "Pets": total_luck += item.get('luck', 0)
-                    
-                    # ADDED: Accumulate attributes from mixed categories safely to match descriptions
-                    if cat != "Houses": total_prot += item.get('prot', 0)
-                    if cat != "Pets": total_luck += item.get('luck', 0)
+                    total_prot = max(total_prot, int(item.get('prot', 0)))
+                    total_luck = max(total_luck, int(item.get('luck', 0)))
 
         rel_luck = 0
         rel_prot = 0 # ADDED: Protection metrics variable layout

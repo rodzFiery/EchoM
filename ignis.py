@@ -23,6 +23,8 @@ from PIL import Image, ImageDraw, ImageOps, ImageEnhance
 import io
 import aiohttp
 
+MAX_LOBBY_PLAYERS = max(2, int(os.getenv("HANGRYGAMES_MAX_PLAYERS", "200")))
+
 # Importação do Lexicon para as frases de efeito
 from lexicon import FieryLexicon
 
@@ -84,16 +86,20 @@ class LobbyView(discord.ui.View):
             return await interaction.followup.send("❌ **The gates are locked.** The session has already begun.", ephemeral=True)
 
         engine = interaction.client.get_cog("IgnisEngine")
-        if not engine: return
+        if not engine:
+            return await interaction.followup.send("❌ The game engine is unavailable. Please contact an administrator.", ephemeral=True)
 
         # FIX: Unified database connection block to eliminate unclosed connection leaks and redundant I/O operations
         with engine.get_db_connection() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS lobby_participants (guild_id INTEGER, user_id INTEGER)")
+            conn.execute("BEGIN IMMEDIATE")
             check = conn.execute("SELECT 1 FROM lobby_participants WHERE guild_id = ? AND user_id = ?", (interaction.guild.id, interaction.user.id)).fetchone()
             if check:
                 return await interaction.followup.send("🫦 **You are already chained in the Red Room.** There is no escape now.", ephemeral=True)
-            
-            conn.execute("INSERT INTO lobby_participants (guild_id, user_id) VALUES (?, ?)", (interaction.guild.id, interaction.user.id))
+            count = conn.execute("SELECT COUNT(*) FROM lobby_participants WHERE guild_id = ?", (interaction.guild.id,)).fetchone()[0]
+            if count >= MAX_LOBBY_PLAYERS:
+                return await interaction.followup.send(f"❌ This lobby is full ({MAX_LOBBY_PLAYERS}/{MAX_LOBBY_PLAYERS}).", ephemeral=True)
+            conn.execute("INSERT OR IGNORE INTO lobby_participants (guild_id, user_id) VALUES (?, ?)", (interaction.guild.id, interaction.user.id))
             conn.commit()
 
             rows = conn.execute("SELECT user_id FROM lobby_participants WHERE guild_id = ?", (interaction.guild.id,)).fetchall()
@@ -157,9 +163,27 @@ class LobbyView(discord.ui.View):
         if owner_id and interaction.user.id != owner_id and not is_staff:
             return await interaction.followup.send("🔒 **Neuro lock: you do not have the required clearence level.**", ephemeral=True)
         
+        if not engine:
+            return await interaction.followup.send("❌ Game engine unavailable. Please contact an administrator.", ephemeral=True)
         with engine.get_db_connection() as conn:
             rows = conn.execute("SELECT user_id FROM lobby_participants WHERE guild_id = ?", (interaction.guild.id,)).fetchall()
-            self.participants = [r[0] for r in rows]
+        valid_ids = []
+        for row in rows:
+            member = interaction.guild.get_member(row[0])
+            if member is None:
+                try:
+                    member = await interaction.guild.fetch_member(row[0])
+                except discord.NotFound:
+                    member = None
+                except discord.HTTPException:
+                    return await interaction.followup.send("Discord could not verify every lobby member. Please try starting again in a moment.", ephemeral=True)
+            if member is not None and not member.bot and interaction.channel.permissions_for(member).view_channel:
+                valid_ids.append(member.id)
+        with engine.get_db_connection() as conn:
+            conn.execute("DELETE FROM lobby_participants WHERE guild_id = ?", (interaction.guild.id,))
+            conn.executemany("INSERT OR IGNORE INTO lobby_participants (guild_id, user_id) VALUES (?, ?)", [(interaction.guild.id, uid) for uid in valid_ids])
+            conn.commit()
+        self.participants = valid_ids
 
         if len(self.participants) < 2:
             return await interaction.followup.send("Need at least 2 sexy fucks !", ephemeral=True)
@@ -588,6 +612,17 @@ class IgnisEngine(commands.Cog):
             conn.execute("CREATE TABLE IF NOT EXISTS lobby_participants (guild_id INTEGER, user_id INTEGER)")
             conn.commit()
 
+    @commands.Cog.listener()
+    async def on_member_remove(self, member):
+        """Remove departed members from any persisted lobby in this guild."""
+        table_name = "lobby_participants"
+        with self.get_db_connection() as conn:
+            conn.execute(f"DELETE FROM {table_name} WHERE guild_id = ? AND user_id = ?", (member.guild.id, member.id))
+            conn.commit()
+        lobby = self.current_lobbies.get(member.guild.id)
+        if lobby and hasattr(lobby, "participants"):
+            lobby.participants = [uid for uid in lobby.participants if uid != member.id]
+
     def calculate_level(self, current_xp):
         level = 1
         xp_needed = 500
@@ -709,22 +744,17 @@ class IgnisEngine(commands.Cog):
             return buf
 
     async def get_market_bonuses(self, inventory):
+        """Resolve all numeric inventory effects from the live shop catalogue."""
+        shop = self.bot.get_cog("Shop") or self.bot.get_cog("ShopSystem")
         fb_prot = 0
         final_luck = 0
-        for item in inventory:
-            if item in ["Damp Cell", "Rusty Locker", "Shadowed Shack", "Stone Alcove", "Maimed Tent"]: fb_prot = max(fb_prot, 1)
-            elif item in ["Sinner's Flat", "Guard's Bunk", "Brick Bunker", "Tribute Lodge", "Basement Vault"]: fb_prot = max(fb_prot, 2)
-            elif item in ["Gothic Manor", "Obsidian Villa", "Neon Penthouse", "Hidden Sanctuary", "Merchant's Estate"]: fb_prot = max(fb_prot, 4)
-            elif item in ["Velvet Dungeon", "Crystal Cathedral", "Shadow Fortress", "Iron Monastery", "Sky-Bound Spire"]: fb_prot = max(fb_prot, 8)
-            elif item in ["The Ivory Tower", "Abyssal Throne", "Grand Exhibition Hall", "Molten Citadel", "Kraken's Maw"]: fb_prot = max(fb_prot, 10)
-            elif item in ["The Forbidden Palace", "Dominion Prime", "Eternity's Bastion", "The Red Sun"]: fb_prot = max(fb_prot, 12)
-            elif item == "Absolute Null": fb_prot = max(fb_prot, 15)
-
-            if item in ["Scrawny Rat", "One-EyED Cat", "Sewer Toad", "Maimed Pigeon", "Starving Cur"]: final_luck = max(final_luck, 1)
-            elif item in ["Pit Viper", "Trained Raven", "Black Rabbit", "Ferret Thief", "Dungeon Bat"]: final_luck = max(final_luck, 2)
-            elif item in ["Shadow Panther", "Silver Wolf", "Mech Spider", "Blood Hound", "Harpy Chick"]: final_luck = max(final_luck, 4)
-            elif item in ["Obsidian Gargoyle", "Succubus Spirit", "Void Serpent", "Iron Golem Minion", "Spectral Stag"]: final_luck = max(final_luck, 8)
-            elif item in ["Inferno Drake", "Master's Shadow", "Lich Owl", "Behemoth Cub", "Siren of Pits"]: final_luck = max(final_luck, 12)
+        if not shop:
+            return fb_prot, final_luck
+        for owned_name in inventory or []:
+            item, _category, _tier = shop.get_item_details(owned_name)
+            if item:
+                fb_prot = max(fb_prot, int(item.get("prot", 0)))
+                final_luck = max(final_luck, int(item.get("luck", 0)))
         return fb_prot, final_luck
 
     async def start_battle(self, channel, participants, edition, rules_override=None):
@@ -1064,9 +1094,8 @@ class IgnisEngine(commands.Cog):
             elif winner_class_name == "Exhibitionist": flame_multiplier = 1.40
             elif winner_class_name == "Switch": flame_multiplier = 1.14
 
-            total_flames_won = int(25000 * flame_multiplier)
-
-            await self.update_user_stats(winner_final['id'], amount=75000, xp_gain=5000, wins=1, source="Game Win")
+            reward_result = await self.update_user_stats(winner_final['id'], amount=25000, xp_gain=5000, wins=1, source="Game Win")
+            total_flames_won = int(reward_result.get("flames", 25000)) if isinstance(reward_result, dict) else 25000
             
             f_raw = self.get_user(winner_final['id'])
             f_u = dict(f_raw) if f_raw else {}
